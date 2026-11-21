@@ -13,6 +13,8 @@
     TIME cycles the length of each tone, ALL plays the whole list.
   - Player screen: STOP, - / + volume, NEXT (when playing a list).
   - Screen turns off after 20 s; tap or short-press the side button to wake.
+  - After 5 min idle with nothing playing (and not on USB power) the watch
+    goes into light sleep; touch or the side button wakes it.
   - Buttons fire after being held for 0.5 s (a bar fills to show progress).
   - First start: touch alignment (hold three + targets). Hold the side button
     ~2 s on the list screen to redo it.
@@ -26,6 +28,8 @@
 #include <Wire.h>
 #include <Preferences.h>
 #include <driver/i2s.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <LovyanGFX.hpp>
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
@@ -46,6 +50,8 @@
 #define PIN_I2S_WCLK   15
 #define PIN_I2S_DOUT   46
 #define TOUCH_ADDR     0x38
+#define PIN_TOUCH_INT  16     // FT6336U interrupt (low = touch)
+#define PIN_PMU_INT    21     // AXP2101 interrupt (low = side button etc.)
 
 // If the screen's red and blue look swapped, set this to 1.
 #define DISPLAY_RGB_ORDER 0
@@ -57,6 +63,7 @@
 #define SAMPLE_RATE     96000   // 96 kHz: ~4.8 samples per cycle even at 20 kHz
 #define VIBE_BELOW_HZ   40.0f
 #define SCREEN_TIMEOUT  20000
+#define SLEEP_TIMEOUT   300000UL   // 5 min idle with nothing playing -> sleep
 
 // ---------- Display ----------
 class LGFX : public lgfx::LGFX_Device {
@@ -804,6 +811,8 @@ void setup() {
   initPower();
   delay(50);
 
+  pinMode(PIN_TOUCH_INT, INPUT_PULLUP);
+  pinMode(PIN_PMU_INT, INPUT_PULLUP);
   Wire1.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL);
   delay(300);                       // touch chip needs time after power-up
   bool touchOk = touchPresent();
@@ -859,6 +868,50 @@ void setup() {
   lastActivity = millis();
 }
 
+// ---------- Sleep ----------
+// Light sleep after SLEEP_TIMEOUT of no use with nothing playing (about 2.4 mA
+// per LilyGO, versus tens of mA awake). Touch or the side button wakes it and
+// it carries on where it left off. Skipped while USB power is connected so
+// installing new firmware always works.
+void goToSleep() {
+  setBacklight(false);
+  lcd.sleep();
+  pmu.disableALDO2();                          // backlight power off
+  drv.writeRegister8(0x01, 0x40);              // vibration driver standby
+
+  // wake lines must be idle (high) or the watch would wake straight away
+  uint32_t t0 = millis();
+  while (digitalRead(PIN_TOUCH_INT) == LOW && millis() - t0 < 500) delay(10);
+  bool touchWake = digitalRead(PIN_TOUCH_INT) == HIGH;
+  pmu.getIrqStatus();
+  pmu.clearIrqStatus();
+
+  if (touchWake) gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable((gpio_num_t)PIN_PMU_INT, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  Serial.flush();
+
+  esp_light_sleep_start();                     // ---- asleep until touch / button ----
+
+  gpio_wakeup_disable((gpio_num_t)PIN_TOUCH_INT);
+  gpio_wakeup_disable((gpio_num_t)PIN_PMU_INT);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+  pmu.getIrqStatus();                          // swallow the waking button press
+  pmu.clearIrqStatus();
+
+  pmu.enableALDO2();
+  drv.setMode(DRV2605_MODE_REALTIME);
+  drv.setRealtimeValue(0);
+  lcd.wakeup();
+
+  // the touch that woke the watch must not also press a button
+  fingerDown = true; fired = true; pressedId = B_NONE; lastRawTouch = millis();
+  if (screen != LIST) screen = LIST;
+  drawList();                                  // fresh battery reading
+  setBacklight(true);
+  lastActivity = millis();
+}
+
 void loop() {
   static uint32_t lastPmuPoll = 0;
   uint32_t now = millis();
@@ -893,6 +946,12 @@ void loop() {
   }
 
   if (screenOn && screen != TOUCHTEST && (int32_t)(millis() - lastActivity) > SCREEN_TIMEOUT) setBacklight(false);
+
+  // sleep after 5 min idle, nothing playing, finger off, not on USB power
+  if (screen != PLAYER && curItem < 0 && !fingerDown &&
+      (int32_t)(millis() - lastActivity) > (int32_t)SLEEP_TIMEOUT && !pmu.isVbusIn()) {
+    goToSleep();
+  }
 
   // vibration pulses for low frequencies
   if (vibeActive && !vibeSteady) {

@@ -31,6 +31,8 @@ On first start the watch asks you to press and hold three **+** targets. This li
 
 The screen turns off after 20 s; tap to wake.
 
+**Sleep:** after 5 minutes with no taps and nothing playing, the watch goes into light sleep (about 2.4 mA, so days of standby on a charge instead of hours). Touch the screen or press the side button to wake it; it returns to the list screen. It doesn't sleep while USB power is connected, so installing firmware always works.
+
 ## Building it yourself
 Arduino IDE with the **esp32 by Espressif 2.0.x** core. Board: *ESP32S3 Dev Module*, USB CDC On Boot: Enabled, Flash Size: 16MB, PSRAM: OPI.
 Libraries: LovyanGFX, XPowersLib, Adafruit DRV2605 (+ Adafruit BusIO).
