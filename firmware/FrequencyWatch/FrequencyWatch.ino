@@ -15,6 +15,8 @@
   - Screen turns off after 20 s; tap or short-press the side button to wake.
   - After 5 min idle with nothing playing (and not on USB power) the watch
     goes into light sleep; touch or the side button wakes it.
+  - After 10 min idle it switches itself off; press the side button to turn
+    it back on.
   - Buttons fire after being held for 0.5 s (a bar fills to show progress).
   - First start: touch alignment (hold three + targets). Hold the side button
     ~2 s on the list screen to redo it.
@@ -64,6 +66,7 @@
 #define VIBE_BELOW_HZ   40.0f
 #define SCREEN_TIMEOUT  20000
 #define SLEEP_TIMEOUT   300000UL   // 5 min idle with nothing playing -> sleep
+#define OFF_TIMEOUT     600000UL   // 10 min idle -> power off completely
 
 // ---------- Display ----------
 class LGFX : public lgfx::LGFX_Device {
@@ -889,9 +892,23 @@ void goToSleep() {
   if (touchWake) gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable((gpio_num_t)PIN_PMU_INT, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
+  // timer: if still untouched at OFF_TIMEOUT, switch the watch off entirely
+  esp_sleep_enable_timer_wakeup((uint64_t)(OFF_TIMEOUT - SLEEP_TIMEOUT) * 1000ULL);
   Serial.flush();
 
-  esp_light_sleep_start();                     // ---- asleep until touch / button ----
+  for (;;) {
+    esp_light_sleep_start();                   // ---- asleep until touch / button / timer ----
+    if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) break;
+    if (!pmu.isVbusIn()) {
+      // 10 minutes without use: power off. Press the side button to turn on.
+      drv.setRealtimeValue(0);
+      pmu.shutdown();
+      delay(1000);                             // not reached
+    }
+    // on USB power: stay asleep, no more timer
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  }
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 
   gpio_wakeup_disable((gpio_num_t)PIN_TOUCH_INT);
   gpio_wakeup_disable((gpio_num_t)PIN_PMU_INT);
